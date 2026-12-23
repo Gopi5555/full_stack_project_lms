@@ -42,7 +42,7 @@ public class AiController {
 				"Create " + count(r, 15, 30) + " multiple-choice questions.\nTopic: " + topic(r) + "\nDifficulty: "
 						+ level(r) + "\nReturn a JSON array. Each item has exactly these keys: "
 						+ "question, optionA, optionB, optionC, optionD, correctAnswer. "
-						+ "correctAnswer is the single letter A, B, C or D. Exactly one option is correct.",
+						+ "correctAnswer is exactly one character: A, B, C or D (never the word option). Exactly one option is correct.",
 				true));
 	}
 

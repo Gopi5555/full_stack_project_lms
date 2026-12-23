@@ -12,6 +12,7 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
@@ -24,12 +25,15 @@ public class AiService {
 
 	private final String apiKey;
 	private final String model;
+	private final String fallbackModel;
 	private final RestClient client;
 	private final Map<Long, long[]> usage = new ConcurrentHashMap<>();
 
-	public AiService(@Value("${app.ai.api-key:}") String apiKey, @Value("${app.ai.model}") String model) {
+	public AiService(@Value("${app.ai.api-key:}") String apiKey, @Value("${app.ai.model}") String model,
+			@Value("${app.ai.fallback-model:}") String fallbackModel) {
 		this.apiKey = apiKey;
 		this.model = model;
+		this.fallbackModel = fallbackModel;
 		JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory();
 		factory.setReadTimeout(Duration.ofSeconds(60));
 		this.client = RestClient.builder().requestFactory(factory)
@@ -37,7 +41,6 @@ public class AiService {
 	}
 
 	/** Asks the AI and returns its text. If json is true the text is a JSON document. */
-	@SuppressWarnings("unchecked")
 	public String ask(Long userId, String system, String prompt, boolean json) {
 		if (apiKey.isBlank()) {
 			throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "AI is not configured (GEMINI_API_KEY)");
@@ -50,17 +53,59 @@ public class AiService {
 				"generationConfig", json
 						? Map.of("responseMimeType", "application/json", "temperature", 0.6)
 						: Map.of("temperature", 0.8));
-		try {
-			Map<String, Object> res = client.post().uri("/models/" + model + ":generateContent")
-					.header("x-goog-api-key", apiKey).contentType(MediaType.APPLICATION_JSON).body(body).retrieve()
-					.body(Map.class);
-			List<Map<String, Object>> candidates = (List<Map<String, Object>>) res.get("candidates");
-			Map<String, Object> content = (Map<String, Object>) candidates.get(0).get("content");
-			List<Map<String, Object>> parts = (List<Map<String, Object>>) content.get("parts");
-			return clean((String) parts.get(0).get("text"));
-		} catch (RestClientException | NullPointerException | IndexOutOfBoundsException e) {
+		// try the main model, then the backup model; retry once when Google is busy
+		String[] models = fallbackModel.isBlank() || fallbackModel.equals(model) ? new String[] { model }
+				: new String[] { model, fallbackModel };
+		RestClientResponseException last = null;
+		for (String m : models) {
+			for (int attempt = 0; attempt < 2; attempt++) {
+				try {
+					return call(m, body);
+				} catch (RestClientResponseException e) {
+					last = e;
+					int code = e.getStatusCode().value();
+					System.err.println("AI call failed (" + m + "): HTTP " + code + " " + e.getResponseBodyAsString());
+					if (code != 429 && code != 500 && code != 503) {
+						break; // wrong key or model: retrying will not help, try the next model
+					}
+					sleep(2000);
+				} catch (RestClientException | NullPointerException | IndexOutOfBoundsException e) {
+					System.err.println("AI call failed (" + m + "): " + e);
+					break;
+				}
+			}
+		}
+		if (last != null && last.getStatusCode().value() == 503) {
 			throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
-					"The AI service could not answer right now. Please try again in a minute.");
+					"The AI model is busy right now. Please try again in a minute.");
+		}
+		throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+				"AI provider error" + (last == null ? "" : " " + last.getStatusCode().value())
+						+ ". Check GEMINI_API_KEY and AI_MODEL.");
+	}
+
+	@SuppressWarnings("unchecked")
+	private String call(String modelName, Map<String, Object> body) {
+		Map<String, Object> res = client.post().uri("/models/" + modelName + ":generateContent")
+				.header("x-goog-api-key", apiKey).contentType(MediaType.APPLICATION_JSON).body(body).retrieve()
+				.body(Map.class);
+		List<Map<String, Object>> candidates = (List<Map<String, Object>>) res.get("candidates");
+		Map<String, Object> content = (Map<String, Object>) candidates.get(0).get("content");
+		List<Map<String, Object>> parts = (List<Map<String, Object>>) content.get("parts");
+		StringBuilder text = new StringBuilder();
+		for (Map<String, Object> part : parts) {
+			if (part.get("text") instanceof String t && !Boolean.TRUE.equals(part.get("thought"))) {
+				text.append(t);
+			}
+		}
+		return clean(text.toString());
+	}
+
+	private static void sleep(long ms) {
+		try {
+			Thread.sleep(ms);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
 		}
 	}
 

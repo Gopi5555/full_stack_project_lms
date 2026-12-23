@@ -18,6 +18,17 @@ function toList(data) {
   return inner;
 }
 
+// "B", "b", "optionB", "Option B", "B)" or the option's own text -> "B"
+function letterOf(q) {
+  const raw = String(q.correctAnswer ?? "").trim();
+  const m = raw.match(/^(?:option\s*)?([ABCD])\b/i) || raw.match(/([ABCD])\s*$/i);
+  if (m) return m[1].toUpperCase();
+  const idx = ["A", "B", "C", "D"].find(
+    (L) => String(q[`option${L}`] ?? "").trim().toLowerCase() === raw.toLowerCase()
+  );
+  return idx || "A";
+}
+
 function download(name, text) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
@@ -67,11 +78,22 @@ function AiGenerator() {
         setItems(toList(obj.questions));
       } else {
         setTitle(topic);
-        setItems(toList(res.data));
+        const list = toList(res.data);
+        setItems(tab === "quiz" ? list.map((q) => ({ ...q, correctAnswer: letterOf(q) })) : list);
       }
       setMsg("✅ Generated. Review and edit before publishing.");
     } catch (e) {
-      setMsg(`❌ ${e.response?.data?.message || "Could not generate. Try again."}`);
+      const r = e.response;
+      setMsg(
+        `❌ ${
+          r?.data?.message ||
+          (r
+            ? `Server error ${r.status}`
+            : e.name === "SyntaxError" || e.message === "bad format"
+            ? "The AI answer was not in the expected format. Click Generate again."
+            : "Cannot reach the backend. Wait a minute for it to wake up, then check REACT_APP_API_URL and CORS_ORIGINS.")
+        }`
+      );
     } finally {
       setLoading(false);
     }
